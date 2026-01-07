@@ -7,6 +7,7 @@ import type {
   OrderSide,
   OrderStatus,
   OrderType,
+  OrderWithAttachments,
   TimeInForce,
 } from '../domain/order';
 import type { GatewayClient } from './gateway-client';
@@ -71,7 +72,16 @@ interface IbkrReplyResponse {
 export class IbkrOrderRepository implements OrderRepository {
   constructor(private readonly client: GatewayClient) {}
 
-  async placeOrder(accountId: string, request: CreateOrderRequest): Promise<Order> {
+  async placeOrder(accountId: string, request: CreateOrderRequest): Promise<Order | OrderWithAttachments> {
+    // If stopLoss or takeProfit is provided, place orders together
+    if (request.stopLoss || request.takeProfit) {
+      return this.placeOrderWithAttachments(accountId, request);
+    }
+
+    return this.placeSingleOrder(accountId, request);
+  }
+
+  private async placeSingleOrder(accountId: string, request: CreateOrderRequest): Promise<Order> {
     const ibkrOrder: Record<string, unknown> = {
       acctId: accountId,
       conid: request.conid,
@@ -104,7 +114,7 @@ export class IbkrOrderRepository implements OrderRepository {
     log.debug(`Placing order: ${JSON.stringify(ibkrOrder)}`);
 
     // Initial order submission
-    const response = await this.client.post<(IbkrOrderConfirmation | IbkrOrderPlaced)[]>(
+    const response = await this.client.post<(IbkrOrderConfirmation | IbkrOrderPlaced)[] | { error: string }>(
       `/v1/api/iserver/account/${accountId}/orders`,
       { orders: [ibkrOrder] }
     );
@@ -133,6 +143,272 @@ export class IbkrOrderRepository implements OrderRepository {
     };
   }
 
+  private async placeOrderWithAttachments(accountId: string, request: CreateOrderRequest): Promise<OrderWithAttachments> {
+    const exitSide: OrderSide = request.side === 'buy' ? 'sell' : 'buy';
+    const orders: Record<string, unknown>[] = [];
+
+    // Build main order with cOID for linking
+    const mainOrder: Record<string, unknown> = {
+      acctId: accountId,
+      conid: request.conid,
+      orderType: this.toIbkrOrderType(request.type),
+      side: request.side.toUpperCase(),
+      quantity: request.quantity,
+      tif: request.timeInForce ?? 'DAY',
+      cOID: request.clientOrderId ?? `entry-${Date.now()}`,
+    };
+
+    if (request.limitPrice !== undefined) {
+      mainOrder.price = request.limitPrice;
+    }
+
+    orders.push(mainOrder);
+
+    // Build stop-loss order if provided
+    if (request.stopLoss) {
+      orders.push({
+        acctId: accountId,
+        conid: request.conid,
+        orderType: 'STP',
+        side: exitSide.toUpperCase(),
+        quantity: request.quantity,
+        price: request.stopLoss.stopPrice,
+        tif: request.stopLoss.timeInForce ?? 'GTC',
+        parentId: mainOrder.cOID,
+      });
+    }
+
+    // Build take-profit order(s) if provided
+    const takeProfitConfigs = this.normalizeTakeProfits(request.takeProfit, request.quantity);
+    for (const tp of takeProfitConfigs) {
+      orders.push({
+        acctId: accountId,
+        conid: request.conid,
+        orderType: 'LMT',
+        side: exitSide.toUpperCase(),
+        quantity: tp.quantity,
+        price: tp.limitPrice,
+        tif: tp.timeInForce ?? 'GTC',
+        parentId: mainOrder.cOID,
+      });
+    }
+
+    log.debug(`Placing order with attachments: ${JSON.stringify(orders)}`);
+
+    // Submit all orders in a single request
+    const response = await this.client.post<(IbkrOrderConfirmation | IbkrOrderPlaced)[] | { error: string }>(
+      `/v1/api/iserver/account/${accountId}/orders`,
+      { orders }
+    );
+
+    log.debug(`Order with attachments response: ${JSON.stringify(response)}`);
+
+    const results = await this.handleMultiOrderResponse(response);
+
+    if (results.length === 0) {
+      throw new Error('No order results returned from IBKR');
+    }
+
+    const expectedCount = orders.length;
+    if (results.length < expectedCount) {
+      log.warn(`Expected ${expectedCount} order results, got ${results.length}. Some attached orders may not have been created.`);
+    }
+
+    const now = new Date();
+    const instrument: Instrument = { conid: request.conid, symbol: '', type: 'stock' };
+
+    const result: OrderWithAttachments = {
+      order: {
+        orderId: results[0].orderId,
+        accountId,
+        instrument,
+        side: request.side,
+        type: request.type,
+        quantity: request.quantity,
+        limitPrice: request.limitPrice,
+        timeInForce: request.timeInForce ?? 'DAY',
+        clientOrderId: request.clientOrderId,
+        status: results[0].status,
+        filledQuantity: 0,
+        createdAt: now,
+        updatedAt: now,
+      },
+    };
+
+    let resultIndex = 1;
+
+    // Add stop-loss to response if it was requested and we have a result for it
+    if (request.stopLoss && resultIndex < results.length) {
+      result.stopLoss = {
+        orderId: results[resultIndex].orderId,
+        accountId,
+        instrument,
+        side: exitSide,
+        type: 'stop',
+        quantity: request.quantity,
+        stopPrice: request.stopLoss.stopPrice,
+        timeInForce: request.stopLoss.timeInForce ?? 'GTC',
+        parentId: results[0].orderId,
+        status: results[resultIndex].status,
+        filledQuantity: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      resultIndex++;
+    }
+
+    // Add take-profit(s) to response if requested and we have results for them
+    const remainingResults = results.length - resultIndex;
+    if (takeProfitConfigs.length > 0 && remainingResults > 0) {
+      const tpResultCount = Math.min(takeProfitConfigs.length, remainingResults);
+      
+      if (tpResultCount === 1) {
+        // Single take-profit: return as object
+        const tp = takeProfitConfigs[0];
+        result.takeProfit = {
+          orderId: results[resultIndex].orderId,
+          accountId,
+          instrument,
+          side: exitSide,
+          type: 'limit',
+          quantity: tp.quantity!,
+          limitPrice: tp.limitPrice,
+          timeInForce: tp.timeInForce ?? 'GTC',
+          parentId: results[0].orderId,
+          status: results[resultIndex].status,
+          filledQuantity: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+      } else {
+        // Multiple take-profits: return as array (only those that were created)
+        result.takeProfit = takeProfitConfigs.slice(0, tpResultCount).map((tp, i) => ({
+          orderId: results[resultIndex + i].orderId,
+          accountId,
+          instrument,
+          side: exitSide,
+          type: 'limit' as const,
+          quantity: tp.quantity!,
+          limitPrice: tp.limitPrice,
+          timeInForce: tp.timeInForce ?? 'GTC',
+          parentId: results[0].orderId,
+          status: results[resultIndex + i].status,
+          filledQuantity: 0,
+          createdAt: now,
+          updatedAt: now,
+        }));
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Normalize take-profit config(s) into an array with quantities.
+   * If quantities are not specified, splits evenly across all levels.
+   */
+  private normalizeTakeProfits(
+    takeProfit: CreateOrderRequest['takeProfit'],
+    totalQuantity: number
+  ): Array<{ limitPrice: number; quantity: number; timeInForce?: TimeInForce }> {
+    if (!takeProfit) return [];
+
+    // Convert single config to array
+    const configs = Array.isArray(takeProfit) ? takeProfit : [takeProfit];
+    
+    if (configs.length === 0) return [];
+
+    // Check if all configs have explicit quantities
+    const hasExplicitQuantities = configs.every(c => c.quantity !== undefined);
+    
+    if (hasExplicitQuantities) {
+      // Validate total doesn't exceed order quantity
+      const totalTpQty = configs.reduce((sum, c) => sum + (c.quantity ?? 0), 0);
+      if (totalTpQty > totalQuantity) {
+        throw new Error(`Take-profit quantities (${totalTpQty}) exceed order quantity (${totalQuantity})`);
+      }
+      return configs.map(c => ({
+        limitPrice: c.limitPrice,
+        quantity: c.quantity!,
+        timeInForce: c.timeInForce,
+      }));
+    }
+
+    // Split quantity evenly across take-profit levels
+    const baseQty = Math.floor(totalQuantity / configs.length);
+    const remainder = totalQuantity % configs.length;
+
+    return configs.map((c, i) => ({
+      limitPrice: c.limitPrice,
+      // Add 1 to first 'remainder' orders to distribute remainder
+      quantity: baseQty + (i < remainder ? 1 : 0),
+      timeInForce: c.timeInForce,
+    }));
+  }
+
+  /**
+   * Handle multi-order response which may contain multiple order confirmations/results
+   */
+  private async handleMultiOrderResponse(
+    response: (IbkrOrderConfirmation | IbkrOrderPlaced)[] | { error: string }
+  ): Promise<{ orderId: string; status: OrderStatus }[]> {
+    // Check for error response
+    if (response && !Array.isArray(response) && 'error' in response) {
+      throw new Error(`Order failed: ${response.error}`);
+    }
+
+    if (!response || !Array.isArray(response) || response.length === 0) {
+      throw new Error('Empty response from bracket order placement');
+    }
+
+    const first = response[0];
+    if (!first) {
+      throw new Error(`Invalid bracket order response: ${JSON.stringify(response)}`);
+    }
+
+    // Check if this is a confirmation request
+    if ('id' in first && 'message' in first) {
+      const confirmation = first as IbkrOrderConfirmation;
+      log.info(`Order requires confirmation: ${confirmation.message.join('; ')}`);
+
+      const replyResponse = await this.client.post<IbkrReplyResponse[] | { error: string }>(
+        `/v1/api/iserver/reply/${confirmation.id}`,
+        { confirmed: true }
+      );
+
+      log.debug(`Bracket reply response: ${JSON.stringify(replyResponse)}`);
+
+      if (replyResponse && !Array.isArray(replyResponse) && 'error' in replyResponse) {
+        throw new Error(`Order confirmation failed: ${replyResponse.error}`);
+      }
+
+      if (replyResponse && Array.isArray(replyResponse) && replyResponse.length > 0) {
+        return this.handleMultiOrderResponse(replyResponse as (IbkrOrderConfirmation | IbkrOrderPlaced)[]);
+      }
+
+      throw new Error('Order confirmation failed - no response from reply endpoint');
+    }
+
+    // Collect all order_id results from the response array
+    const results: { orderId: string; status: OrderStatus }[] = [];
+    for (const item of response) {
+      if (item && 'order_id' in item) {
+        const placed = item as IbkrOrderPlaced;
+        log.info(`Order placed: ${placed.order_id}`);
+        results.push({
+          orderId: placed.order_id,
+          status: this.mapStatus(placed.order_status ?? 'submitted', 0, 0),
+        });
+      }
+    }
+
+    if (results.length === 0) {
+      throw new Error(`Unexpected bracket order response: ${JSON.stringify(response)}`);
+    }
+
+    return results;
+  }
+
   private toIbkrOrderType(type: OrderType): string {
     switch (type) {
       case 'market': return 'MKT';
@@ -146,13 +422,23 @@ export class IbkrOrderRepository implements OrderRepository {
    * IBKR may return confirmation requests for various reasons (price constraints, etc.)
    */
   private async handleOrderResponse(
-    response: (IbkrOrderConfirmation | IbkrOrderPlaced)[]
+    response: (IbkrOrderConfirmation | IbkrOrderPlaced)[] | { error: string }
   ): Promise<{ orderId: string; status: OrderStatus }> {
-    if (!response || response.length === 0) {
+    // IBKR returns a plain error object (not array) for some errors
+    if (response && !Array.isArray(response) && 'error' in response) {
+      throw new Error(`Order failed: ${response.error}`);
+    }
+
+    if (!response || !Array.isArray(response) || response.length === 0) {
       throw new Error('Empty response from order placement');
     }
 
     const first = response[0];
+
+    // IBKR API may return arrays with undefined elements
+    if (!first) {
+      throw new Error(`Invalid response element: ${JSON.stringify(response)}`);
+    }
 
     // Check if this is a confirmation request (has 'id' and 'message' fields)
     if ('id' in first && 'message' in first) {
@@ -160,20 +446,25 @@ export class IbkrOrderRepository implements OrderRepository {
       log.info(`Order requires confirmation: ${confirmation.message.join('; ')}`);
 
       // Auto-confirm the order
-      const replyResponse = await this.client.post<IbkrReplyResponse[]>(
+      const replyResponse = await this.client.post<IbkrReplyResponse[] | { error: string }>(
         `/v1/api/iserver/reply/${confirmation.id}`,
         { confirmed: true }
       );
 
       log.debug(`Reply response: ${JSON.stringify(replyResponse)}`);
 
+      // Check for error response
+      if (replyResponse && !Array.isArray(replyResponse) && 'error' in replyResponse) {
+        throw new Error(`Order confirmation failed: ${replyResponse.error}`);
+      }
+
       // The reply may itself require further confirmation (nested confirmations)
       // Recursively handle until we get an order_id
-      if (replyResponse && replyResponse.length > 0) {
+      if (replyResponse && Array.isArray(replyResponse) && replyResponse.length > 0) {
         return this.handleOrderResponse(replyResponse as (IbkrOrderConfirmation | IbkrOrderPlaced)[]);
       }
 
-      throw new Error('Order confirmation failed - no response');
+      throw new Error('Order confirmation failed - no response from reply endpoint');
     }
 
     // This is a successful order placement
@@ -230,7 +521,7 @@ export class IbkrOrderRepository implements OrderRepository {
 
     log.debug(`Sending modify request: ${JSON.stringify(modifyRequest)}`);
 
-    const response = await this.client.post<(IbkrOrderConfirmation | IbkrOrderPlaced)[]>(
+    const response = await this.client.post<(IbkrOrderConfirmation | IbkrOrderPlaced)[] | { error: string }>(
       `/v1/api/iserver/account/${accountId}/order/${orderId}`,
       modifyRequest
     );

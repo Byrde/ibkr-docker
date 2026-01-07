@@ -5,6 +5,7 @@ import {
   OrderSchema,
   OrdersResponseSchema,
   CreateOrderRequestSchema,
+  CreateOrderResponseSchema,
   ModifyOrderRequestSchema,
   ErrorSchema,
 } from '../schemas';
@@ -37,12 +38,12 @@ export async function orderRoutes(fastify: FastifyInstance, deps: OrderRouteDeps
 
   fastify.post<{ Body: CreateOrderRequest }>('/orders', {
     schema: {
-      description: 'Place a new order',
+      description: 'Place a new order. Optionally include stopLoss to create an attached stop-loss order.',
       tags: ['Orders'],
       security: [{ basicAuth: [] }],
       body: CreateOrderRequestSchema,
       response: {
-        201: OrderSchema,
+        201: CreateOrderResponseSchema,
         404: ErrorSchema,
       },
     },
@@ -52,8 +53,8 @@ export async function orderRoutes(fastify: FastifyInstance, deps: OrderRouteDeps
       return reply.status(404).send({ error: 'No accounts found' });
     }
 
-    const order = await deps.orderRepository.placeOrder(accounts[0], request.body);
-    return reply.status(201).send(order);
+    const result = await deps.orderRepository.placeOrder(accounts[0], request.body);
+    return reply.status(201).send(result);
   });
 
   fastify.put<{ Params: { orderId: string }; Body: ModifyOrderRequest }>(

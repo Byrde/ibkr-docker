@@ -99,6 +99,25 @@ export const OrderSchema = {
   ],
 } as const;
 
+export const StopLossConfigSchema = {
+  type: 'object',
+  properties: {
+    stopPrice: { type: 'number', description: 'Stop price for the stop-loss order', example: 145.0 },
+    timeInForce: { type: 'string', enum: ['DAY', 'GTC'], description: 'Time in force (defaults to GTC)', example: 'GTC' },
+  },
+  required: ['stopPrice'],
+} as const;
+
+export const TakeProfitConfigSchema = {
+  type: 'object',
+  properties: {
+    limitPrice: { type: 'number', description: 'Limit price for the take-profit order', example: 160.0 },
+    quantity: { type: 'number', description: 'Quantity for this take-profit level. If not specified, quantity is split evenly.', example: 33 },
+    timeInForce: { type: 'string', enum: ['DAY', 'GTC'], description: 'Time in force (defaults to GTC)', example: 'GTC' },
+  },
+  required: ['limitPrice'],
+} as const;
+
 export const CreateOrderRequestSchema = {
   type: 'object',
   properties: {
@@ -108,9 +127,20 @@ export const CreateOrderRequestSchema = {
     quantity: { type: 'number', minimum: 1, example: 100 },
     limitPrice: { type: 'number', description: 'Required for limit orders', example: 150.0 },
     stopPrice: { type: 'number', description: 'Required for stop orders', example: 145.0 },
-    timeInForce: { type: 'string', enum: ['DAY', 'GTC'], default: 'DAY', example: 'DAY' },
+    timeInForce: { type: 'string', enum: ['DAY', 'GTC'], description: 'Time in force (defaults to DAY)', example: 'DAY' },
     clientOrderId: { type: 'string', description: 'Client-assigned order ID for referencing in parentId' },
     parentId: { type: 'string', description: 'Parent order ID (for attached stop-loss orders)' },
+    stopLoss: { 
+      ...StopLossConfigSchema,
+      description: 'Optional attached stop-loss order',
+    },
+    takeProfit: {
+      oneOf: [
+        { ...TakeProfitConfigSchema, description: 'Single take-profit level' },
+        { type: 'array', items: TakeProfitConfigSchema, description: 'Multiple take-profit levels for scaling out' },
+      ],
+      description: 'Optional take-profit order(s). Single object or array for multiple levels.',
+    },
   },
   required: ['conid', 'side', 'type', 'quantity'],
 } as const;
@@ -130,6 +160,30 @@ export const OrdersResponseSchema = {
     orders: { type: 'array', items: OrderSchema },
   },
   required: ['orders'],
+} as const;
+
+/** Response schema when order includes attached orders */
+export const OrderWithAttachmentsResponseSchema = {
+  type: 'object',
+  properties: {
+    order: OrderSchema,
+    stopLoss: OrderSchema,
+    takeProfit: {
+      oneOf: [
+        OrderSchema,
+        { type: 'array', items: OrderSchema },
+      ],
+    },
+  },
+  required: ['order'],
+} as const;
+
+/** Response can be either a single order or order with attachments */
+export const CreateOrderResponseSchema = {
+  oneOf: [
+    OrderSchema,
+    OrderWithAttachmentsResponseSchema,
+  ],
 } as const;
 
 // Market data schemas

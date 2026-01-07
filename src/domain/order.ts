@@ -30,6 +30,18 @@ export interface Order {
   updatedAt: Date;
 }
 
+export interface StopLossConfig {
+  stopPrice: number;
+  timeInForce?: TimeInForce;
+}
+
+export interface TakeProfitConfig {
+  limitPrice: number;
+  /** Quantity for this take-profit level. If not specified, quantity is split evenly across all take-profits. */
+  quantity?: number;
+  timeInForce?: TimeInForce;
+}
+
 export interface CreateOrderRequest {
   conid: number;
   side: OrderSide;
@@ -40,6 +52,10 @@ export interface CreateOrderRequest {
   timeInForce?: TimeInForce;
   clientOrderId?: string;
   parentId?: string;
+  /** Optional attached stop-loss order */
+  stopLoss?: StopLossConfig;
+  /** Optional attached take-profit order(s). Can be a single config or array for multiple levels. */
+  takeProfit?: TakeProfitConfig | TakeProfitConfig[];
 }
 
 export interface ModifyOrderRequest {
@@ -48,13 +64,22 @@ export interface ModifyOrderRequest {
   stopPrice?: number;
 }
 
+/** Response when order includes attached orders (stop-loss and/or take-profit) */
+export interface OrderWithAttachments {
+  order: Order;
+  stopLoss?: Order;
+  /** Take-profit order(s). Array when multiple levels are specified. */
+  takeProfit?: Order | Order[];
+}
+
 export interface OrderRepository {
-  placeOrder(accountId: string, request: CreateOrderRequest): Promise<Order>;
+  placeOrder(accountId: string, request: CreateOrderRequest): Promise<Order | OrderWithAttachments>;
   modifyOrder(accountId: string, orderId: string, request: ModifyOrderRequest): Promise<Order>;
   cancelOrder(accountId: string, orderId: string): Promise<void>;
   getOrders(accountId: string): Promise<Order[]>;
   getOrder(accountId: string, orderId: string): Promise<Order | null>;
 }
+
 
 
 
